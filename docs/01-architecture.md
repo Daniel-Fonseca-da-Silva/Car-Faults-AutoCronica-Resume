@@ -50,7 +50,7 @@ flowchart TB
     RAG["KeywordRetriever"]
   end
 
-  G["Gemini"] --- GR["Groq"] --- OR["OpenRouter :free"]
+  G["Gemini (+ backup key)"] --- GR["Groq"] --- MI["Mistral"] --- OR["OpenRouter :free"]
 
   B --> RSC
   B --> BFF
@@ -93,13 +93,13 @@ The most important rule in the architecture: **only `car-faults-api` talks to `c
 
 ## The lookup flow
 
-`GET /v1/lookups?brand=…&model=…&year=…&engine=…&fuelType=…[&doors=…][&language=…]`
+`GET /v1/lookups?brand=…&model=…[&name=…]&year=…&engine=…&fuelType=…[&doors=…][&language=…]`
 
 ```mermaid
 flowchart TD
   A["Lookup request"] --> K{"Redis<br/>vehicle:lookup:…"}
   K -- HIT --> R["Response"]
-  K -- MISS --> V{"VehicleModel exists?<br/>(brand, model, engine,<br/>fuelType, doors, year in range)"}
+  K -- MISS --> V{"VehicleModel exists?<br/>(brand, model, name, engine,<br/>fuelType, doors, year in range)"}
   V -- no --> G1["Anti-abuse gate"] --> AI1["AI: POST /lookup"] --> P1["Transaction:<br/>create VehicleModel (single year)<br/>+ KnownIssues + Fixes"]
   V -- yes --> L{"Issues in requested language?"}
   L -- yes --> F["Attach fixes + votes"]
@@ -112,7 +112,8 @@ flowchart TD
 Key points (in `car-faults-api/src/lookups/lookups.service.ts`):
 
 - **Year matching by range.** A `VehicleModel` has `yearFrom`/`yearTo`. The service first looks for an open-ended row (`yearTo IS NULL`, `yearFrom <= year`), then a closed range that contains the year. Models created by the AI start with `yearFrom = yearTo = year`, so repeating the exact same year hits the database. An admin can widen the range later.
-- **`doors` is optional but part of the identity.** A 3-door and a 5-door Polo can be different entries.
+- **`doors` is optional but part of the identity.** A 3-door and a 5-door Polo can be different entries. A row with `doors = NULL` means "unknown": it matches any requested door count, but an exact match always wins, and a different known door count is not a match.
+- **`name` is optional and part of the identity.** It is compared by equality. A request without a name matches only rows stored without one (`IS NULL`), never any row with a name. The name is also sent to the AI service, which returns it with the generation code when known, or `null` when it was not given.
 - **The anti-abuse gate only applies on the AI path.** Cache and DB hits don't need Turnstile and don't use the mobile quota:
   - `X-Client: mobile` → `AiRateLimiterService`: a `throttle:ai:mobile:{ip}` counter in Redis (`INCR` + `PEXPIRE`), capped by `THROTTLE_AI_MOBILE_LIMIT`/`_TTL_MS`. If Redis fails, the request **is allowed** (fail-open), the same as the cache.
   - Any other client → `TurnstileService`: requires the `x-turnstile-token` header, checked against Cloudflare's `siteverify`. On failure → `403` with `code: "TURNSTILE_REQUIRED"`.
@@ -123,7 +124,7 @@ Key points (in `car-faults-api/src/lookups/lookups.service.ts`):
 
 ### Lookup by path (read-only)
 
-`GET /v1/lookups/by-path?make=…&model=…&year=…&fuelType=…&engine=…` resolves URL slugs to an existing `VehicleModel`. It **never triggers the AI** and doesn't need Turnstile: this is the endpoint public/indexed pages use. If the vehicle doesn't exist it returns `404`.
+`GET /v1/lookups/by-path?make=…&model=…&year=…&fuelType=…&engine=…` resolves URL slugs to an existing `VehicleModel` (through the indexed slug columns). It **never triggers the AI** and doesn't need Turnstile: this is the endpoint public/indexed pages use. If the vehicle doesn't exist it returns `404`. The result is cached by vehicle id and language (see the caching table).
 
 ## Web: from search to canonical page
 
@@ -225,15 +226,18 @@ Image upload is a separate step: the client first uploads the file to R2 through
 There are two levels of i18n:
 
 1. **Interface**: message files (`messages/{locale}/*.json` on the web, `lib/l10n/*.arb` in the app).
-2. **Content**: every `known_issue` has a `locale` column. The same vehicle can have its set of issues in `pt-PT`, `en-GB` and `es-ES`, generated or translated on demand (see the lookup flow).
+2. **Content**: every `known_issue` has a `locale` column. The same vehicle can have its set of issues in any of the nine product locales, generated or translated on demand (see the lookup flow).
 
-For aggregated listings (`GET /v1/platform/faults`, the "most reported faults"), if the requested language has no content yet, the API falls back to the first language that does, in the order `pt-PT → en-GB → es-ES`, and returns `contentLocale` on each item so the client knows which language the text is in.
+### Content locales and fallback
+
+The nine product locales are `pt-PT`, `pt-BR`, `en-GB`, `en-US`, `es-ES`, `es-MX`, `fr-FR`, `de-DE` and `it-IT`. For aggregated listings (`GET /v1/platform/faults`, the "most reported faults"), if the requested language has no content yet, the API falls back to the first locale that does, in the order `pt-PT → pt-BR → en-GB → en-US → es-ES → es-MX → fr-FR → de-DE → it-IT`, and returns `contentLocale` on each item so the client knows which language the text is in. The web only indexes defect pages in the locales that have content.
 
 ## Caching and invalidation
 
 | Redis key | Contents | TTL |
 |---|---|---|
-| `vehicle:lookup:{brand}:{model}:{year}:{engine}[:doors][:fuel][:lang]` | Full lookup response | `REDIS_LOOKUP_CACHE_TTL_MS` |
+| `vehicle:lookup:{brand}:{model}:{name}:{year}:{engine}[:doors][:fuel][:lang]` (empty `name` segment when there is no name) | Full lookup response | `REDIS_LOOKUP_CACHE_TTL_MS` |
+| `vehicle:lookup-by-id:{vehicleModelId}:{lang}` | Lookup by path, once the vehicle is resolved (`/lookups/by-path`) | `REDIS_LOOKUP_CACHE_TTL_MS` |
 | `user:{id}` | User (used by `JwtStrategy`) | `REDIS_USER_CACHE_TTL_MS` |
 | `user:stats:{id}` | Profile stats | `REDIS_USER_STATS_CACHE_TTL_MS` |
 | `platform:stats` | Home page totals | `REDIS_PLATFORM_CACHE_TTL_MS` |
@@ -251,7 +255,7 @@ For aggregated listings (`GET /v1/platform/faults`, the "most reported faults"),
 | Decision | Rejected alternative | Reason |
 |---|---|---|
 | Separate AI service in Python | Calling LLMs directly from Nest | Isolates SDKs, versioned prompts and failover. The backend only knows a stable HTTP contract (`AiLookupResult`). |
-| Chain of free-tier providers (Gemini → Groq → OpenRouter) | A single paid provider | Zero cost at this stage; one provider failing doesn't take the product down. |
+| Chain of free-tier providers (Gemini, with a backup key → Groq → Mistral → OpenRouter) | A single paid provider | Zero cost at this stage; one provider failing doesn't take the product down. |
 | Cache → DB → AI | Always generating | Latency (the AI takes tens of seconds) and cost. Each vehicle is generated **once** per language. |
 | Translate rather than generate for another language | Generating per language | Consistency across languages and fewer tokens. |
 | Keyword RAG over files versioned in Git | Vector database | The corpus is small; it keeps the service stateless and auditable in Git. Phase 2 (embeddings) is planned. |

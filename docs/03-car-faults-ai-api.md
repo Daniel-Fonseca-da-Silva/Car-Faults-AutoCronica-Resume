@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md)
 
-A **stateless** FastAPI microservice that answers one question: *"for this vehicle, what usually fails, how serious is it, at what mileage, and how is it fixed?"*. It also translates sets of known issues between `pt-PT`, `en-GB` and `es-ES`.
+A **stateless** FastAPI microservice that answers one question: *"for this vehicle, what usually fails, how serious is it, at what mileage, and how is it fixed?"*. It also translates sets of known issues between the nine product locales (`pt-PT`, `pt-BR`, `en-GB`, `en-US`, `es-ES`, `es-MX`, `fr-FR`, `de-DE`, `it-IT`).
 
 It is called **only** by `car-faults-api`. It has no database, no response cache, and it is not exposed to browsers.
 
@@ -28,9 +28,9 @@ It is called **only** by `car-faults-api`. It has no database, no response cache
 | Validation | Pydantic 2 + pydantic-settings |
 | HTTP to LLMs | httpx (async) |
 | Rate limiting | slowapi (in memory, or Redis via `REDIS_URL`) |
-| LLMs | Gemini → Groq → OpenRouter `:free` (or a deterministic stub) |
+| LLMs | Gemini (+ optional backup key) → Groq → Mistral → OpenRouter `:free` (or a deterministic stub) |
 | Quality | Ruff, mypy, pytest (coverage ≥ 90%), pip-audit |
-| Runtime | Python 3.11, `distroless/python3-debian12` nonroot image |
+| Runtime | Python 3.11 (`distroless/python3-debian12` nonroot image, Python 3.11.2; `async-timeout` is pinned explicitly for it) |
 
 ## Layout
 
@@ -52,7 +52,7 @@ app/
     v1/                       # system_prompt.txt, translate_system_prompt.txt, few-shot examples
   services/
     lookup_service.py  translate_service.py
-    providers/                # base, chain, gemini, groq, openrouter, openai_compatible, stub, retry
+    providers/                # base, chain, gemini, groq, mistral, openrouter, openai_compatible, stub, retry
     retrieval/                # KeywordRetriever + KnowledgeChunk
     response_quality.py       # usefulness gates (post-LLM)
     response_safety.py        # URL filter for sources (post-LLM)
@@ -87,6 +87,7 @@ Swagger at `/docs` and ReDoc at `/redoc`, both **disabled** when `APP_ENV=produc
 {
   "brand": "Volkswagen",
   "model": "Polo",
+  "name": "Polo 6C",
   "year": 2015,
   "engine": "1.2 TSI",
   "fuelType": "gasoline",
@@ -95,9 +96,10 @@ Swagger at `/docs` and ReDoc at `/redoc`, both **disabled** when `APP_ENV=produc
 }
 ```
 
-- `fuelType`: `gasoline | diesel | electric | gpl | hybrid`. With `electric`, `engine` may be the sentinel `"electric"`.
-- `language`: `pt-PT | en-GB | es-ES` (default `en-GB`).
-- Vehicle fields: 1-64 characters, only letters (including accented ones), digits, space and `. - / ( ) +`.
+- `name` is optional: the commercial name the user gave (e.g. `"Polo"`). When it is absent, the prompt says `name=unknown` and the response returns `"name": null`.
+- `fuelType`: `gasoline | diesel | electric | gpl | hybrid | ethanol | flex`. With `electric`, `engine` may be the sentinel `"electric"`.
+- `language`: one of the nine product locales (`pt-PT | pt-BR | en-GB | en-US | es-ES | es-MX | fr-FR | de-DE | it-IT`). Default `en-GB`.
+- Vehicle fields (`brand`, `model`, `name`, `engine`): 1-64 characters, only letters (including accented ones), digits, space and `. - / ( ) +`.
 
 Response (mirrors Nest's `AiLookupResult`, in camelCase):
 
@@ -118,8 +120,7 @@ Response (mirrors Nest's `AiLookupResult`, in camelCase):
       "fixes": [
         {
           "summary": "Recharge refrigerant and locate the leak",
-          "steps": "1. Diagnosis… 2. Tools/parts… 3. Procedure… 4. Verification… 5. When to go to a workshop…",
-          "estimatedCostEur": 120
+          "steps": "1. Diagnosis… 2. Tools/parts… 3. Procedure… 4. Verification… 5. When to go to a workshop…"
         }
       ]
     }
@@ -155,14 +156,17 @@ flowchart LR
 
 `ProviderChain` tries the configured providers **in order** and returns the first result that passes validation and the quality gate:
 
-| # | Provider | Default model | Implementation |
+| # | Provider | Key / model (env) | Implementation |
 |---|---|---|---|
-| 1 | Google Gemini | `gemini-3.6-flash` | Native API, `responseMimeType: application/json` |
-| 2 | Groq | `openai/gpt-oss-120b` | OpenAI-compatible, `response_format: json_object` (optional) |
-| 3 | OpenRouter | `meta-llama/llama-3.3-70b-instruct:free` | OpenAI-compatible, optional JSON mode (`OPENROUTER_JSON_OBJECT`) |
+| 1 | Google Gemini | `GEMINI_API_KEY` + `GEMINI_MODEL` | Native API, `responseMimeType: application/json` |
+| 2 | Gemini backup | `GEMINI_API_KEY_BACKUP` + `GEMINI_MODEL` | Same model on a second key (separate project/quota), tried right after the primary |
+| 3 | Groq | `GROQ_API_KEY` + `GROQ_MODEL` | OpenAI-compatible, `response_format: json_object` (optional) |
+| 4 | Mistral | `MISTRAL_API_KEY` + `MISTRAL_MODEL` | `services/providers/mistral.py` |
+| 5 | OpenRouter | `OPENROUTER_API_KEY` + `OPENROUTER_MODEL` | OpenAI-compatible, optional JSON mode (`OPENROUTER_JSON_OBJECT`) |
 
-- **A provider without a key is skipped.** Leave out `GEMINI_API_KEY` and the chain starts at Groq.
-- **Per-provider retry**: up to 2 more attempts with 1 s and 2 s backoff on `429/502/503/504`, before moving on. This absorbs rate-limit spikes without using up the failover.
+- **A provider without its key is skipped.** The chain is built only from the keys that are set, in the order above.
+- **No default models.** Each provider whose key is set needs its `*_MODEL`; the service refuses to start if a key is set without its model.
+- **Per-provider retry**: up to 2 more attempts with 1 s and 2 s backoff on `429/502/503/504`, before moving on. This absorbs rate-limit spikes without using up the failover. A `429` whose body reports an exhausted quota (e.g. `resource_exhausted`, `per-day`) is not retried: it moves straight to the next provider.
 - **Failover**: a `ProviderError` (HTTP error, invalid JSON, invalid schema, zero issues) moves on to the next provider. If none succeeds, `AllProvidersFailedError` → `503`.
 - **Metrics**: every success logs `provider`, `latency_ms`, `tokens_in` and `tokens_out` (`AI_LOG_METRICS`).
 - **Stub**: `AI_PROVIDER_MODE=stub` returns deterministic responses with no network, used in tests and CI. In production (`APP_ENV=production|prod`) the stub **is refused**: in `stub` mode, or in `chain` mode with no keys at all, the service raises an error instead of serving fake content.
@@ -189,6 +193,8 @@ What the `system_prompt` requires, in short:
 - **`steps` in 5 fixed points**: diagnosis → tools/parts → procedure → verification → when to go to a professional (mandatory for aviation, marine and high-voltage work).
 - **Honesty rule**: for obscure vehicles, fewer issues and never invented costs, mileages or URLs. `sources` only contains real, known URLs; otherwise a short source name, or nothing.
 - **Field mapping by category**: `doors` only for cars/vans; `typicalKm` only where wear is measured in distance.
+- **Commercial name**: when a `name` was given, it is returned with the generation/chassis code added only if it is known for that year (e.g. `Polo` → `Polo 6N1`); otherwise the given name is returned unchanged. With no `name`, the response is `null`. A name is never invented.
+- **No cost estimates in the response**: fixes no longer carry `estimatedCostEur`. If a model still sends it, the schema drops the field instead of rejecting the whole response.
 
 ## RAG: curated knowledge base
 
@@ -262,8 +268,8 @@ The vehicle fields ultimately come from users, so they're treated as hostile dat
 | `MAX_REQUEST_BODY_BYTES` | `262144` | Body size limit |
 | `AI_PROVIDER_MODE` | `chain` | `chain` \| `stub` |
 | `AI_TIMEOUT_SECONDS` | `20` | Timeout per provider call |
-| `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | None | Leave out to skip the provider |
-| `GEMINI_MODEL` / `GROQ_MODEL` / `OPENROUTER_MODEL` | see table above | Models |
+| `GEMINI_API_KEY` / `GEMINI_API_KEY_BACKUP` / `GROQ_API_KEY` / `MISTRAL_API_KEY` / `OPENROUTER_API_KEY` | None | Leave out to skip the provider |
+| `GEMINI_MODEL` / `GROQ_MODEL` / `MISTRAL_MODEL` / `OPENROUTER_MODEL` | None | **Required** for each provider whose key is set (no defaults) |
 | `AI_RESPONSE_FORMAT_JSON` / `OPENROUTER_JSON_OBJECT` | `true` | Turn off for models that reject JSON mode |
 | `AI_LOG_METRICS` | `true` | Latency/token logging |
 | `RAG_ENABLED` / `RAG_MAX_CHUNKS` / `KNOWLEDGE_DIR` | `true` / `5` / `app/knowledge` | RAG |
@@ -286,4 +292,4 @@ make test-coverage            # pytest --cov-fail-under=90
 docker compose up -d --build
 ```
 
-Tests load `.env.test` (`AI_PROVIDER_MODE=stub`, `RAG_ENABLED=false`) and **never** call a real provider. CI has three jobs: `lint` (Ruff + mypy), `test` (pytest, 90% gate) and `audit` (`pip-audit` on dependencies).
+Tests load `.env.test` (`AI_PROVIDER_MODE=stub`, `RAG_ENABLED=false`, `MAX_REQUEST_BODY_BYTES=262144` pinned so a local `.env` can't break them) and **never** call a real provider. CI has three jobs: `lint` (Ruff + mypy), `test` (pytest, 90% gate) and `audit` (`pip-audit` on dependencies).

@@ -49,6 +49,7 @@ The web applies UX guards (`proxy.ts` middleware + `requireAdminUser()`), but **
 | Lookup throttler | `THROTTLE_LOOKUPS_*` on `/v1/lookups/*` |
 | Turnstile | Required for web clients **only** when the lookup will generate/translate with AI; `TURNSTILE_ENABLED=false` only locally/in tests |
 | Mobile AI quota | `throttle:ai:mobile:{ip}` with `THROTTLE_AI_MOBILE_*` |
+| Internal bypass | `X-Internal-Api-Key` (compared in constant time with `INTERNAL_API_KEY`) lets the web server skip the throttler on its public catalog calls. It is server-to-server only and never reaches the browser |
 | AI service | Bearer `API_KEY` (constant-time comparison with `secrets.compare_digest`), slowapi `RATE_LIMIT` per IP, body ≤ 256 KiB, CORS off by default |
 | Retries | Nest: 1 retry for fast failures only; AI: 2 retries per provider with backoff. Avoids amplifying spikes |
 
@@ -72,6 +73,11 @@ The web applies UX guards (`proxy.ts` middleware + `requireAdminUser()`), but **
 - API CORS: explicit list in `CORS_ORIGINS`, `credentials: true`, no wildcard.
 - API cookie: `COOKIE_SAME_SITE` (default `lax`) and `COOKIE_SECURE` (must be `true` with `none`).
 - The web uses its own `SameSite=Lax` cookie, so it doesn't rely on third-party cookies.
+- **Web security headers** (`next.config.ts`, applied to every route):
+  - `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`: no other site can embed the pages in a frame (anti-clickjacking).
+  - `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`.
+  - `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`: the browser features the site doesn't use are disabled.
+- **Search form state** is kept in the browser's `sessionStorage` only for the current tab session, so it survives a language switch but not a new session. Nothing sensitive is stored there.
 
 ## Secrets and configuration
 
@@ -93,7 +99,7 @@ Both backends run on **distroless nonroot** images (`gcr.io/distroless/nodejs24-
 | Topic | Implementation |
 |---|---|
 | Data collected | Name, email and avatar from the Google account; published content; activity (searches, issues viewed, favorites) for the user's own stats |
-| Policy | `/privacy` on the web (3 languages) and a legal screen in the app (`assets/legal/privacy_*.json`) |
+| Policy | `/privacy` on the web (all nine locales) and a legal screen in the app (`assets/legal/privacy_*.json`) |
 | Account deletion | App (Profile → danger zone), web (Profile), and the public `/account-deletion` page. The API anonymizes and soft-deletes |
 | Web cookies | Accept/Reject banner; Google Consent Mode starts as `denied`; AdSense and Vercel Analytics only after accepting |
 | In-app ads | UMP consent before AdMob is initialized; no consent, no ads |

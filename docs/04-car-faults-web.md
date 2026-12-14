@@ -36,7 +36,7 @@ The public Auto Crónica site at [autocronica.autos](https://autocronica.autos).
 
 ## Route map
 
-Every page lives under `app/[locale]/`, with `locale ∈ {pt-PT, en-GB, es-ES}`.
+Every page lives under `app/[locale]/`, with `locale ∈ {pt-PT, pt-BR, en-GB, en-US, es-ES, es-MX, fr-FR, de-DE, it-IT}` (the nine product locales, `i18n/locales.ts`).
 
 | Route | Type | Description |
 |---|---|---|
@@ -68,7 +68,7 @@ Route Handlers (outside the locale):
 | `GET /api/bff?path=/v1/…` | Same-origin GET proxy to the API, adding the Bearer on the server. Only accepts paths starting with `/v1/` |
 | `GET /api/auth/session?code=&locale=` | Exchanges the OAuth code for the JWT and sets the `access_token` cookie |
 | `DELETE /api/auth/session` | Clears the cookie |
-| `POST /api/lookup/prepare` | Runs the Turnstile-protected lookup and returns the canonical `href` |
+| `POST /api/lookup/prepare` | Runs the Turnstile-protected lookup (forwarding the optional `name`) and returns the canonical `href` |
 
 Also: `sitemap.ts`, `robots.ts`, `opengraph-image.png`, icons.
 
@@ -99,6 +99,7 @@ flowchart LR
 |---|---|---|
 | `serverApiFetch(path, init)` | Server Components, Route Handlers, Server Actions | Reads the `access_token` cookie and sends `Authorization: Bearer`; `cache: "no-store"` |
 | `apiFetch(path)` | Client Components (reads) | Calls `/api/bff?path=…` with `credentials: include` |
+| `publicApiFetch(path)` (`lib/api/public-client.ts`) | Public pages (catalog, vehicle pages, sitemap) | Server-only. Sends `X-Internal-Api-Key` (from `INTERNAL_API_KEY`), which lets the API skip its throttler, and caches responses for 3 hours (`PUBLIC_CATALOG_REVALIDATE_SECONDS`) under the `public-catalog` tag. Admin writes invalidate that tag, so changes show up without waiting for the cache |
 | Server Actions (`lib/api/comments.ts`, `reviews.ts`, `fixes.ts`, `storage.ts`, `reports.ts`, `account.ts`, `admin-*.ts`) | Mutations | Run on the server; the token is never exposed to client JavaScript |
 
 `*.server.ts` modules are only imported from server code. Shared types live in `types/`.
@@ -118,10 +119,12 @@ The full login flow is in [01 · Architecture](01-architecture.md#authentication
 
 `components/home/vehicle-search-form.tsx`:
 
-1. The user picks make/model (autocomplete from `lib/mocks/vehicle-makes.ts`), year, fuel type, engine and doors.
+1. The user picks make/model (autocomplete from `lib/mocks/vehicle-makes.ts`), an optional commercial **name** (e.g. `Polo 6N1`, placeholder in the form), year, fuel type, engine (picked from a list of displacements, up to 8.4 L; not needed for electric vehicles, which send the `electric` sentinel) and doors.
 2. The `turnstile-widget` gets a token from Cloudflare.
-3. `POST /api/lookup/prepare` calls `GET /v1/lookups` with `x-turnstile-token`, and API errors are mapped to stable codes (`TURNSTILE_REQUIRED`, `INVALID_CRITERIA`, `LOOKUP_UNAVAILABLE`, `LOOKUP_FAILED`) that the UI translates.
-4. On success it gets the canonical `href` (`buildLookupHref`, using `slugify`) and navigates to the vehicle page, which is rendered on the server through `/v1/lookups/by-path`.
+3. `POST /api/lookup/prepare` calls `GET /v1/lookups` with `x-turnstile-token` (the `name` is sent only when filled), and API errors are mapped to stable codes (`TURNSTILE_REQUIRED`, `INVALID_CRITERIA`, `LOOKUP_UNAVAILABLE`, `LOOKUP_FAILED`) that the UI translates.
+4. On success it gets the canonical `href` (`buildLookupHref`, using `slugify`), clears the form and navigates to the vehicle page, which is rendered on the server through `/v1/lookups/by-path`.
+
+**Fields survive a language switch.** Changing the site language remounts the form, so every field value is kept in `sessionStorage` (`hooks/use-session-string-state.ts`, keys `vehicle-search:*`). The values are wiped only after a successful search, so the form is empty when the user comes back to it.
 
 Why not render the result straight away? Because this way the final page is always the same one, at a stable URL that is indexable, shareable and cacheable, whether the visitor came from the search form or from Google.
 
@@ -131,7 +134,8 @@ Why not render the result straight away? Because this way the final page is alwa
 |---|---|
 | One page per vehicle plus hierarchical hubs | `defects/[make]/…/[engine]` routes |
 | Dynamic sitemap | `app/sitemap.ts`: static pages × locales + makes, models and vehicles from `GET /v1/platform/vehicles` (paged to the end). If the API fails, only the static pages are returned |
-| hreflang | `lib/seo/build-hreflang.ts`: alternates for the 3 locales |
+| hreflang | `lib/seo/build-hreflang.ts`: alternates for the nine locales |
+| Locale-aware indexing | Defect pages are only indexed in the locales that have content (`contentLocale` from the API); the sitemap's `lastmod` uses each vehicle's real last-update date |
 | Metadata | `lib/seo/build-page-metadata.ts`: title, description, canonical, Open Graph; `noIndex` for admin and private pages |
 | Structured data (JSON-LD) | `WebSite` + `Organization` (home), `Vehicle` + `FAQPage` (issues as questions/answers) on the vehicle page, `BreadcrumbList` on the hubs |
 | Visible breadcrumbs | `components/seo/page-breadcrumbs.tsx` |
@@ -140,7 +144,8 @@ Why not render the result straight away? Because this way the final page is alwa
 ## Internationalization
 
 - `i18n/routing.ts`: `localePrefix: "always"`, `localeDetection: true`, default `pt-PT`.
-- Messages in `messages/{locale}/{namespace}.json`, 15 namespaces: `about`, `account-deletion`, `admin`, `auth`, `common`, `faults`, `favorites`, `garage`, `home`, `nav`, `privacy`, `profile`, `search`, `seo`, `support`.
+- Messages in `messages/{locale}/{namespace}.json`, 15 namespaces (`about`, `account-deletion`, `admin`, `auth`, `common`, `faults`, `favorites`, `garage`, `home`, `nav`, `privacy`, `profile`, `search`, `seo`, `support`) for each of the nine locales.
+- Fuel labels are localized per market: for example `diesel` is shown as "Gasóleo" in `pt-PT`. Regional fuel types are offered only where they exist: `flex` and `ethanol` in `pt-BR`, `flex` in `en-US` (`REGIONAL_FUEL_OPTIONS` in `vehicle-search-form.tsx`).
 - `locale-switcher` with flags (`country-flag-icons`).
 - The UI language is sent as `language` in lookups (`lib/lookup/map-lookup-language.ts`), so the **content** of known issues follows the chosen language.
 
@@ -187,6 +192,7 @@ Convention: every component and every `lib/` module has its `*.test.ts(x)` next 
 | `NEXT_PUBLIC_ADSENSE_CLIENT_ID` | AdSense publisher id; empty = no ads |
 | `NEXT_PUBLIC_ADSENSE_HOME_SLOT` | Home ad slot; empty = hidden |
 | `NEXT_PUBLIC_R2_PUBLIC_BASE_URL` | Same as the API's `R2_PUBLIC_BASE_URL` |
+| `INTERNAL_API_KEY` | Server-only (never `NEXT_PUBLIC_`). Same value as the API's `INTERNAL_API_KEY`; sent on public catalog requests |
 
 ```bash
 npm install

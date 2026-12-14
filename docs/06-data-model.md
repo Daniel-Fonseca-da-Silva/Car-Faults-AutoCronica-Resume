@@ -40,7 +40,7 @@ erDiagram
     int year_to "null = open-ended"
     varchar engine
     int doors "nullable"
-    enum fuel_type "gasoline | diesel | electric | gpl | hybrid"
+    enum fuel_type "gasoline | diesel | electric | gpl | hybrid | ethanol | flex"
     varchar image_url "R2 photo"
     jsonb tech_specs
     timestamptz deleted_at
@@ -51,7 +51,7 @@ erDiagram
     varchar title
     text description
     enum severity "low | medium | high | critical"
-    varchar locale "pt-PT | en-GB | es-ES"
+    varchar locale "one of the nine product locales"
     int typical_km
     jsonb sources "string[]"
     timestamp ai_generated_at "null = created by a human"
@@ -63,7 +63,6 @@ erDiagram
     uuid user_id "nullable"
     varchar summary
     text steps
-    decimal estimated_cost_eur "10,2"
     enum source "ai | user"
     timestamptz deleted_at
   }
@@ -126,8 +125,9 @@ Every table has `created_at` and `updated_at`, and every table except `reports` 
 ## Tables
 
 ### `vehicle_models`: the catalog
-One row is one vehicle **configuration**: make + model + engine + fuel type + doors, valid for a range of years.
+One row is one vehicle **configuration**: make + model + name + engine + fuel type + doors, valid for a range of years.
 
+- `name` is the commercial name when one is known (e.g. `Polo 6C`) and `NULL` otherwise. Lookups match it by equality: a request with a name only matches rows with that name, and a request without one only matches rows stored without a name. Many models have no commercial name, so `NULL` is a valid, common value.
 - Rows created by the AI start with `year_from = year_to = {searched year}`. An admin can widen the range or leave it open (`year_to = NULL`) so one set of issues covers several years.
 - `tech_specs` is free-form JSON (e.g. `{ "power_hp": 75 }`), shown as a grid on the vehicle page.
 - `image_url` is only set by admins (`POST /v1/storage/vehicle-images`).
@@ -140,7 +140,7 @@ One row is one vehicle **configuration**: make + model + engine + fuel type + do
 
 ### `fixes` and `fix_votes`: fixes and votes
 - `source = ai` (from the lookup) or `user` (created by a user, with `user_id`). Admins create/edit through `/v1/admin/fixes`.
-- `estimated_cost_eur` is `DECIMAL(10,2)`, serialized as a string (`"90.00"`) so no precision is lost.
+- There is no cost column any more: migration 20 (`DropFixesEstimatedCostEur`) removed `estimated_cost_eur`, and the services no longer return cost estimates.
 - One vote per user and fix; you can't vote on your own fix.
 
 ### `reviews` and `comments`: community
@@ -148,7 +148,7 @@ One row is one vehicle **configuration**: make + model + engine + fuel type + do
 - `comments.image_url` is validated by the API to belong to the R2 bucket.
 
 ### `user_vehicles`: the garage
-- Can point at the catalog (`vehicle_model_id`) or just store brand/model/year/engine. If the model is deleted, the reference becomes `NULL` and the user's vehicle stays.
+- Can point at the catalog (`vehicle_model_id`) or just store brand/model/year/engine. Without a catalog reference, `name` is required too, because the vehicle is resolved through the lookup by name. If the model is deleted, the reference becomes `NULL` and the user's vehicle stays.
 
 ### `activity_logs`: activity and favorites
 A generic event table that feeds the profile stats:
@@ -202,6 +202,12 @@ The TypeORM entities deliberately don't declare `@Unique` on these tables, and e
 | 17 | `FixUserVehiclesUniqueIndex` | Partial uniqueness for the garage |
 | 18 | `FixReviewsAndFixVotesUniqueIndex` | Partial uniqueness for reviews/votes |
 | 19 | `CreateReports` | Reports |
+| 20 | `DropFixesEstimatedCostEur` | Removes `fixes.estimated_cost_eur` |
+| 21 | `AddEthanolAndFlexFuelTypes` | `ethanol` and `flex` join the fuel type enum |
+| 22 | `AddVehicleModelSearchIndexes` | Slug columns for the path lookup, its index, and `pg_trgm` GIN indexes for the catalog's text filters |
+| 23 | `UseMillisecondPrecisionForCreatedAt` | `created_at` keeps milliseconds, so keyset cursors are stable |
+| 24 | `AddCreatedAtPaginationIndexes` | Indexes for the cursor-paginated lists |
+| 25 | `AddVehicleModelLookupIndex` | `(brand, model, name, engine, year_from)` serves the lookup; replaces `idx_vehicle_models_lookup` |
 
 ```bash
 npm run migration:run         # apply

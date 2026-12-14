@@ -60,7 +60,7 @@ src/
   storage/                # R2 uploads
   platform/               # public stats, top faults, catalog for the sitemap
   admin/                  # CRUD for vehicles/issues/fixes + moderation
-  migrations/             # 19 TypeORM migrations
+  migrations/             # 25 TypeORM migrations (full list in 06)
 ```
 
 Every domain module follows the same pattern: `controller` → `service` → `repository` (a wrapper around TypeORM's `Repository`) → `entity`, with separate input and response DTOs. Responses **never** return entities directly: they always go through a `*ResponseDto`, so internal columns don't leak.
@@ -96,8 +96,8 @@ Legend: 🌐 public · 🔓 optional session · 🔐 JWT required · 🛡️ JWT
 
 | Method | Route | | Description |
 |---|---|---|---|
-| GET | `/lookups` | 🔓 | `brand, model, year (≥1900), engine, fuelType, doors? (1-6), language?`. Headers `x-turnstile-token` (web) or `X-Client: mobile`. May trigger the AI |
-| GET | `/lookups/by-path` | 🌐 | `make, model, year, fuelType, engine, doors?, language?` as slugs. Read-only; `404` if it doesn't exist |
+| GET | `/lookups` | 🔓 | `brand, model, name?, year (≥1900), engine, fuelType, doors? (1-6), language?`. `engine` is normalized to litres between 0.6 and 8.4 (e.g. `1.6`) or `electric`. `name` (e.g. `Polo 6N1`) is optional and part of the vehicle's identity: when omitted, only vehicles stored without a name match. Headers `x-turnstile-token` (web) or `X-Client: mobile`. May trigger the AI |
+| GET | `/lookups/by-path` | 🌐 | `make, model, year, fuelType, engine, doors?, language?` as slugs. Read-only, cached in Redis; `404` if it doesn't exist |
 
 Response (`LookupResponseDto`):
 
@@ -118,7 +118,7 @@ Response (`LookupResponseDto`):
       "typicalKm": 80000,
       "sources": ["https://…"],
       "fixes": [
-        { "id": "uuid", "summary": "…", "steps": "…", "estimatedCostEur": "90.00",
+        { "id": "uuid", "summary": "…", "steps": "…",
           "source": "ai", "likes": 0, "dislikes": 0 }
       ]
     }
@@ -133,8 +133,8 @@ Specific errors: `403 { code: "TURNSTILE_REQUIRED" }`, `429` (global throttler o
 | Method | Route | Description | Cache |
 |---|---|---|---|
 | GET | `/platform/stats` | `{ reportsCount, vehiclesCount, faultsCount }` (`reportsCount` = total number of comments) | Redis |
-| GET | `/platform/faults` | Known issues ranked by **number of comments**; filters `locale, brand, model, year, engine, fuelType, doors`; language fallback with `contentLocale` | Redis |
-| GET | `/platform/vehicles` | Paginated catalog (used by the web's `sitemap.xml`) | None |
+| GET | `/platform/faults` | Known issues ranked by **number of comments**; filters `locale, brand, model, year, engine, fuelType, doors`; language fallback with `contentLocale` (see [01 · Architecture](01-architecture.md#content-locales-and-fallback)) | Redis |
+| GET | `/platform/vehicles` | Paginated catalog (used by the web's `sitemap.xml`). Only models that have known issues; each item includes the display name, `contentLocales` and `updatedAt` (real last-update date for the sitemap) | Redis |
 
 ### Community
 
@@ -162,7 +162,7 @@ Specific errors: `403 { code: "TURNSTILE_REQUIRED" }`, `429` (global throttler o
 | DELETE | `/users/me` | 🔐 | **Anonymizes and soft-deletes**: name, email, avatar and googleId are replaced/cleared |
 | GET | `/user-vehicles` | 🔐 | Paginated garage |
 | GET | `/user-vehicles/status?vehicleModelId=&year=` | 🔐 | Is the vehicle already in the garage? |
-| GET · POST · PATCH · DELETE | `/user-vehicles[/:id]` | 🔐 | CRUD. With `vehicleModelId` it inherits catalog data; without it, `brand/model/engine` are required |
+| GET · POST · PATCH · DELETE | `/user-vehicles[/:id]` | 🔐 | CRUD. With `vehicleModelId` it inherits catalog data; without it, `brand/model/engine` and `name` are required, and the vehicle is resolved through the lookup (a `PATCH` that would leave no name returns `400`) |
 | POST | `/activity-logs` | 🔐 | Records `defect_consulted` (and other creatable types) |
 | GET | `/activity-logs/favorites` | 🔐 | Paginated favorites |
 | GET | `/activity-logs/favorites/:vehicleModelId` | 🔐 | Favorite status |
@@ -211,6 +211,7 @@ Every listing returns `{ items, nextCursor }`. To get the next page, send `?curs
 | auth | `/auth/*` | `THROTTLE_AUTH_TTL_MS`, `THROTTLE_AUTH_LIMIT` |
 | lookups | `/lookups/*` | `THROTTLE_LOOKUPS_TTL_MS`, `THROTTLE_LOOKUPS_LIMIT` |
 | mobile AI | Only when the AI actually runs, with `X-Client: mobile`, per IP | `THROTTLE_AI_MOBILE_TTL_MS`, `THROTTLE_AI_MOBILE_LIMIT` |
+| internal bypass | Any route, when the request carries `X-Internal-Api-Key` equal to `INTERNAL_API_KEY` (sent by the web server on public catalog calls). Compared in constant time; the throttler skips the request | `INTERNAL_API_KEY` |
 
 ## AI integration
 
@@ -250,7 +251,8 @@ See `car-faults-api/.env.example`. Grouped:
 
 | Group | Variables |
 |---|---|
-| App | `NODE_ENV`, `PORT`, `CORS_ORIGINS` |
+| App | `NODE_ENV`, `PORT`, `CORS_ORIGINS`, `TRUST_PROXY_HOPS` (reverse proxies in front of the API, default 1; used to resolve the real client IP for throttling and Turnstile) |
+| Internal | `INTERNAL_API_KEY` (must match `INTERNAL_API_KEY` in car-faults-web; server-to-server only) |
 | Postgres (Nest) | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_NAME` |
 | Postgres (compose) | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT` |
 | Redis | `REDIS_HOST`, `REDIS_PORT`, `REDIS_USER?`, `REDIS_PASSWORD?`, `REDIS_USER_CACHE_TTL_MS`, `REDIS_LOOKUP_CACHE_TTL_MS`, `REDIS_USER_STATS_CACHE_TTL_MS`, `REDIS_PLATFORM_CACHE_TTL_MS` |

@@ -56,9 +56,15 @@ Minimal `.env` for development:
 APP_ENV=development
 API_KEY={generate-a-random-string}
 AI_PROVIDER_MODE=stub          # or "chain" with at least one key below
+# Each provider needs its key AND its model (no defaults; the service refuses to start otherwise)
 # GEMINI_API_KEY=
+# GEMINI_MODEL=
 # GROQ_API_KEY=
+# GROQ_MODEL=
+# MISTRAL_API_KEY=
+# MISTRAL_MODEL=
 # OPENROUTER_API_KEY=
+# OPENROUTER_MODEL=
 RATE_LIMIT=60/minute
 ```
 
@@ -112,6 +118,9 @@ AI_PROVIDER=http
 AI_API_URL=http://localhost:8000/lookup          # from Docker: http://host.docker.internal:8000/lookup
 AI_TRANSLATE_URL=http://localhost:8000/translate
 AI_API_KEY={same-as-the-ai-service-API_KEY}
+
+TRUST_PROXY_HOPS=0                # no reverse proxy locally
+INTERNAL_API_KEY={same-as-the-web-INTERNAL_API_KEY}   # optional locally; lets the web's catalog calls skip the throttler
 
 THROTTLE_TTL_MS=60000
 THROTTLE_LIMIT=120
@@ -168,6 +177,8 @@ npm run dev
 
 With `TURNSTILE_ENABLED=false` in the API, the widget can use [Cloudflare's test sitekey](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).
 
+`INTERNAL_API_KEY` (server-only, no `NEXT_PUBLIC_` prefix) is optional locally. When set, it must match the API's value, and public catalog calls then skip the API throttler.
+
 ### 4. car_faults_app
 
 ```bash
@@ -204,6 +215,7 @@ Values that **must match** across systems:
 | Google client ID (Android) | `GOOGLE_ANDROID_CLIENT_ID` | n/a | n/a | (configured in Google Cloud) |
 | R2 public domain | `R2_PUBLIC_BASE_URL` | n/a | `NEXT_PUBLIC_R2_PUBLIC_BASE_URL` | n/a |
 | Turnstile | `TURNSTILE_SECRET_KEY` | n/a | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | n/a |
+| Internal key (server-to-server) | `INTERNAL_API_KEY` | n/a | `INTERNAL_API_KEY` (server-only) | n/a |
 
 ## Local ports and URLs
 
@@ -313,6 +325,8 @@ Before every release, bump `version:` in `pubspec.yaml` (`x.y.z+build`); the `bu
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | API won't start: `AI_PROVIDER must be "http" in production` | `NODE_ENV=production` with the stub | `AI_PROVIDER=http` + the AI URLs |
+| AI service won't start | A provider key is set without its `*_MODEL` (models have no defaults) | Set the matching `GEMINI_MODEL` / `GROQ_MODEL` / `MISTRAL_MODEL` / `OPENROUTER_MODEL`, or remove the key |
+| `POST /v1/user-vehicles` returns `400` | `name` missing when no `vehicleModelId` is sent | Send `name` (e.g. `6N1`) with `brand`, `model` and `engine` |
 | Lookup returns `503` | AI unreachable or every provider failed | Check the AI service's `/health` and the `ai_lookup_provider_failed` logs |
 | API in Docker can't reach the AI | `localhost` points at the container itself | `http://host.docker.internal:8000/...` (the compose file already has `extra_hosts`) |
 | Web: `403 TURNSTILE_REQUIRED` | Missing/expired token, or mismatched sitekey/secret | Check the sitekey/secret pair; locally use `TURNSTILE_ENABLED=false` |

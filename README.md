@@ -128,6 +128,8 @@ The request can also carry an optional commercial name (e.g. `Polo 6N1`), which 
 
 Before steps 3 and 4, the request has to pass the anti-abuse gate: **Cloudflare Turnstile** on the web (the widget is localized to the page language), and a **per-IP rate limit in Redis** for the mobile app. Details in [Part 01 · Architecture](#01--architecture).
 
+**Progress is reported while it runs.** A search does not wait silently for the answer. The API streams the stages that actually execute (`cache`, `database`, `ai`, `translate`, `saving`) through `GET /v1/lookups/stream`, and the web relays them. Inside the AI stages, the AI service reports its own real steps (knowledge-base retrieval, each provider attempt, validation). The UI never shows a step that did not run. See [The lookup flow](#the-lookup-flow) and [Search with Turnstile](#search-with-turnstile).
+
 ## Quick start (full local environment)
 
 The repositories reference each other by relative path, so clone them side by side.
@@ -312,6 +314,7 @@ Key points (in `car-faults-api/src/lookups/lookups.service.ts`):
 - **Everything in one transaction.** Model, issues and fixes are saved atomically, so a failure halfway through never leaves a partial catalog entry.
 - **Careful retry towards the AI** (`post-ai-with-retry.ts`): at most 2 attempts, only for network errors or **fast** `429/502/503/504` responses (< 5 s). A slow failure means the AI service has already gone through its own provider chain; retrying would just double 47-96 s of latency.
 - **Activity.** With a session (optional guard), the search is logged in `activity_logs` (type `search`) without blocking the response.
+- **Progress.** `GET /v1/lookups/stream` takes the same parameters and applies the same rules, but answers as server-sent events. Each stage is reported when it starts (`cache` → `database` → `ai` or `translate` → `saving`, with a fixed total of 4 steps), so a cache or database hit only sends the stages it ran. The `ai` and `translate` stages also carry the AI service's sub-steps as `detail`. The `done` event is sent only after the transaction has committed, so the page the user is sent to can already read the new data.
 
 #### Lookup by path (read-only)
 
@@ -555,6 +558,7 @@ Legend: 🌐 public · 🔓 optional session · 🔐 JWT required · 🛡️ JWT
 | Method | Route | | Description |
 |---|---|---|---|
 | GET | `/lookups` | 🔓 | `brand, model, name?, year (≥1900), engine, fuelType, doors? (1-6), language?`. `engine` is normalized to litres between 0.6 and 8.4 (e.g. `1.6`) or `electric`. `name` (e.g. `Polo 6N1`) is optional and part of the vehicle's identity: when omitted, only vehicles stored without a name match. Headers `x-turnstile-token` (web) or `X-Client: mobile`. May trigger the AI |
+| GET | `/lookups/stream` | 🔓 | Same parameters, headers and rules as `/lookups`, answered as server-sent events: `stage` events (`stage`, `step`, `total`, and `detail` inside `ai`/`translate`), then `done`, or `error` with the HTTP status `/lookups` would have returned. The web uses it through `POST /api/lookup/prepare` |
 | GET | `/lookups/by-path` | 🌐 | `make, model, year, fuelType, engine, doors?, language?` as slugs. Read-only, cached in Redis; `404` if it doesn't exist |
 
 Response (`LookupResponseDto`):
@@ -681,6 +685,7 @@ src/ai/
   http-ai-lookup.provider.ts        # POST AI_API_URL with Bearer AI_API_KEY
   http-ai-translate.provider.ts     # POST AI_TRANSLATE_URL
   post-ai-with-retry.ts             # 1 retry for fast, transient failures
+  read-ai-lookup-stream.ts          # reads the sidecar's /stream events: phases, result, error
   stub-ai-*.provider.ts             # canned responses for dev/tests
   dto/ai-*-result.dto.ts            # defensive parsing/validation of the response
 ```
@@ -691,6 +696,8 @@ src/ai/
 | `AI_API_URL` | e.g. `http://localhost:8000/lookup` (from Docker: `http://host.docker.internal:8000/lookup`) |
 | `AI_TRANSLATE_URL` | e.g. `http://localhost:8000/translate` |
 | `AI_API_KEY` | Same value as the car-faults-ai-api `API_KEY` |
+
+When a lookup or translation reports progress, the provider calls the sidecar's streaming endpoint: `AI_API_URL` + `/stream` for lookups and `AI_TRANSLATE_URL` + `/stream` for translations. So the values above must be the non-streamed endpoints (ending in `/lookup` and `/translate`); the `/stream` suffix is added by the code.
 
 The AI response is validated (`parseAiLookupResult`) before it is saved. A malformed payload never reaches the database.
 
@@ -795,6 +802,8 @@ scripts/ingest_chunk.py       # CLI to add/update entries
 |---|---|---|---|
 | POST | `/lookup` | Bearer `API_KEY` | Generates known issues + fixes + tech specs |
 | POST | `/translate` | Bearer `API_KEY` | Translates `knownIssues` into another language |
+| POST | `/lookup/stream` | Bearer `API_KEY` | Same body and result as `/lookup`, answered as server-sent events (`phase`, then `result` or `error`) |
+| POST | `/translate/stream` | Bearer `API_KEY` | Same body and result as `/translate`, answered as server-sent events |
 | GET | `/health` | None | Liveness only, no external calls |
 
 Swagger at `/docs` and ReDoc at `/redoc`, both **disabled** when `APP_ENV=production|prod`.
@@ -861,6 +870,23 @@ Response (mirrors Nest's `AiLookupResult`, in camelCase):
 ```
 
 Returns `{ "knownIssues": [...] }` with the same structure. Only text is translated; enums, numbers and URLs stay as they are.
+
+#### Streaming: `/lookup/stream` and `/translate/stream`
+
+Same body, auth and rate limit as the non-streamed endpoints. The response is `text/event-stream`. Each event is one `data:` line with JSON:
+
+| Event | Example | Meaning |
+|---|---|---|
+| `phase` | `{"phase":"retrieval"}` | Knowledge-base retrieval is starting (lookup only) |
+| `phase` | `{"phase":"retrieved","chunks":5}` | Retrieval finished, with the number of reference excerpts (lookup only) |
+| `phase` | `{"phase":"provider","attempt":1,"attempts":3,"provider":"gemini"}` | A provider of the chain is being called |
+| `phase` | `{"phase":"validate"}` | The provider answered; quality checks are running |
+| `phase` | `{"phase":"validated","issues":4}` | The lookup result passed the quality gate (lookup only) |
+| `phase` | `{"phase":"translated","issues":4}` | The translation passed the quality gate (translate only) |
+| `result` | `{"type":"result","data":{...}}` | The same body the non-streamed endpoint returns |
+| `error` | `{"type":"error","status":503}` | The HTTP status the non-streamed endpoint would have returned |
+
+The provider chain does not know how long a model call takes, so there is no progress inside a `provider` attempt. Between two events there can be a long wait (tens of seconds per attempt is normal for the slower providers).
 
 ### Request pipeline
 
@@ -1140,10 +1166,18 @@ The full login flow is in [01 · Architecture](#authentication-web).
 
 `components/home/vehicle-search-form.tsx`:
 
-1. The user picks make/model (autocomplete from `lib/mocks/vehicle-makes.ts`), an optional commercial **name** (e.g. `Polo 6N1`, placeholder in the form), year, fuel type, engine (picked from a list of displacements, up to 8.4 L; not needed for electric vehicles, which send the `electric` sentinel) and doors.
+1. The user picks make/model (autocomplete from `lib/mocks/vehicle-makes.ts`), an optional commercial **name** (e.g. `6N1`, placeholder in the form), year, fuel type, engine (picked from a list of displacements, up to 8.4 L; not needed for electric vehicles, which send the `electric` sentinel) and doors.
 2. The `turnstile-widget` gets a token from Cloudflare.
-3. `POST /api/lookup/prepare` calls `GET /v1/lookups` with `x-turnstile-token` (the `name` is sent only when filled), and API errors are mapped to stable codes (`TURNSTILE_REQUIRED`, `INVALID_CRITERIA`, `LOOKUP_UNAVAILABLE`, `LOOKUP_FAILED`) that the UI translates.
-4. On success it gets the canonical `href` (`buildLookupHref`, using `slugify`), clears the form and navigates to the vehicle page, which is rendered on the server through `/v1/lookups/by-path`.
+3. `POST /api/lookup/prepare` calls `GET /v1/lookups/stream` with `x-turnstile-token` (the `name` is sent only when filled) and answers with newline-delimited JSON: `stage` messages as the lookup advances, then `done` or `error`. Errors found before the stream starts come back as plain JSON. Both use the same stable codes (`TURNSTILE_REQUIRED`, `INVALID_CRITERIA`, `LOOKUP_UNAVAILABLE`, `LOOKUP_FAILED`) that the UI translates.
+4. On `done` it gets the canonical `href` (`buildLookupHref`, using `slugify`), clears the form and navigates to the vehicle page, which is rendered on the server through `/v1/lookups/by-path`.
+
+**Loading overlay.** While the search runs, the page is covered by a dimmed overlay with a spinning icon. Underneath it shows:
+
+- the stage the API is in (checking the cache, searching the database, generating or translating with AI, saving), with the stages already finished marked as done;
+- inside the AI and translation stages, the real sub-steps reported by the AI service: sending the data, knowledge-base excerpts found, the provider attempt with its name, validation, and the number of issues;
+- the time elapsed in the AI or translation stage, updated every second.
+
+The stage count is fixed at four steps, so the progress is per stage and not per second. Texts are in `messages/*/search.json` under `progress`.
 
 **Fields survive a language switch.** Changing the site language remounts the form, so every field value is kept in `sessionStorage` (`hooks/use-session-string-state.ts`, keys `vehicle-search:*`). The values are wiped only after a successful search, so the form is empty when the user comes back to it.
 

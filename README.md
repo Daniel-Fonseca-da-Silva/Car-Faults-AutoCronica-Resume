@@ -97,6 +97,7 @@ Screenshots of the Flutter app on a tablet, in `en-GB` and `pt-PT`.
 - Search by make (from a fixed list of manufacturers), model, year (from 1900), fuel type, engine and (optionally) number of doors.
 - Vehicle page: tech specs, known issues, and a summary by severity (`low`, `medium`, `high`, `critical`).
 - For each known issue: detailed description, typical mileage, sources, and step-by-step fixes. Fixes no longer include a cost estimate.
+- Export a vehicle's known issues to **PDF** or **Excel** (web), generated in the browser. See [Exporting known issues](#exporting-known-issues-pdf-and-excel).
 - Read community reviews (1-5 stars) and comments.
 - A defects hub you can browse by make → model → year → fuel → engine, with canonical, indexable URLs (web). Only models that have known issues appear in the catalog, so there are no thin pages.
 - Languages:
@@ -1060,6 +1061,7 @@ The public Auto Crónica site at [autocronica.autos](https://autocronica.autos).
 - [How the web talks to the API](#how-the-web-talks-to-the-api)
 - [Session and route protection](#session-and-route-protection)
 - [Search with Turnstile](#search-with-turnstile)
+- [Exporting known issues](#exporting-known-issues-pdf-and-excel)
 - [Programmatic SEO](#programmatic-seo)
 - [Internationalization](#internationalization)
 - [Consent, ads and analytics](#consent-ads-and-analytics)
@@ -1077,6 +1079,7 @@ The public Auto Crónica site at [autocronica.autos](https://autocronica.autos).
 | i18n | next-intl 4 (locale prefix always required) |
 | Anti-bot | Cloudflare Turnstile (widget) |
 | Monetization | Google AdSense with Consent Mode v2 · donations (MB WAY, Wise, PIX via QR) |
+| Export | exceljs (Excel) · pdfmake (PDF), loaded on demand in the browser |
 | Analytics | Vercel Analytics, only after consent |
 | Tests | Jest 29 + React Testing Library (coverage ≥ 90%) |
 | Hosting | Vercel |
@@ -1092,7 +1095,7 @@ Every page lives under `app/[locale]/`, with `locale ∈ {pt-PT, pt-BR, en-GB, e
 | `/defects/[make]` | Public, indexable | Hub per make |
 | `/defects/[make]/[model]` | Public, indexable | Hub per model |
 | `/defects/[make]/[model]/[year]` | Public, indexable | Hub per year |
-| `/defects/[make]/[model]/[year]/[fuelType]/[engine]` | Public, indexable | **Vehicle page**: hero, specs, severity summary, accordion of issues with sources, fixes, reviews and comments |
+| `/defects/[make]/[model]/[year]/[fuelType]/[engine]` | Public, indexable | **Vehicle page**: hero, specs, severity summary, accordion of issues with sources, fixes, reviews and comments, and an export menu (PDF / Excel) |
 | `/about` | Public | About the project and its founder |
 | `/support` | Public | Support the project (MB WAY, Wise, PIX with a QR code generated on the client) |
 | `/privacy` | Public | Privacy policy (also the URL declared on Google Play) |
@@ -1183,6 +1186,22 @@ The stage count is fixed at four steps, so the progress is per stage and not per
 
 Why not render the result straight away? Because this way the final page is always the same one, at a stable URL that is indexable, shareable and cacheable, whether the visitor came from the search form or from Google.
 
+### Exporting known issues (PDF and Excel)
+
+The vehicle page has an **Export** menu next to the "Known issues" heading, with two formats:
+
+- **PDF**: a report with the vehicle, its known issues (severity, typical mileage, sources) and their step-by-step fixes, with the Auto Crónica logo and the generation date.
+- **Excel (`.xlsx`)**: three sheets, *Vehicle*, *Issues* and *Solutions*, with a bold header row and wrapped text.
+
+How it works (`lib/export/`, `components/vehicle/export-issues-menu.tsx`):
+
+- The file is built **in the browser** from the lookup data the page already has. Nothing is sent to a server and no extra request is made.
+- The generators (`pdfmake`, `exceljs`) are imported only when the user picks a format, so they add nothing to the initial weight of the vehicle page.
+- Every label comes from the `export` namespace in `messages/*/faults.json`. `getExportLabels` resolves them on the server for the page's locale, so the file is in the same language as the page.
+- The PDF uses Roboto (Regular and Medium, in `public/fonts/`), because pdfmake needs TrueType fonts. Medium stands in for bold.
+- Files are named `{brand}-{model}-{year}-{engine}-{date}.pdf` or `.xlsx`.
+- Excel cells that start with `=`, `+`, `-`, `@`, a tab or a carriage return are stored as text (with a leading apostrophe), which blocks spreadsheet formula injection.
+
 ### Programmatic SEO
 
 | Technique | Implementation |
@@ -1220,14 +1239,14 @@ components/
   header/ footer/ layout/ brand/
   home/              # hero, search form, stats
   faults/            # fault cards + infinite list
-  vehicle/           # hero, specs, accordion, fixes, reviews, comments, report dialog, severity badge
+  vehicle/           # hero, specs, accordion, fixes, reviews, comments, report dialog, severity badge, export menu
   garage/ favorites/ profile/ support/ privacy/ about/
   admin/             # back-office forms and tables
   auth/ security/    # Google login, Turnstile widget
   ads/ analytics/ cookies/ seo/ lists/
 lib/
   api/               # per-resource clients + server-client + client (BFF) + cursor
-  seo/ lookup/ cookies/ ads/ pix/ qr/ faults/ garage/ favorites/ profile/ reviews/ sources/ …
+  seo/ lookup/ cookies/ ads/ pix/ qr/ faults/ garage/ favorites/ profile/ reviews/ sources/ export/ …
   mocks/             # only the search form's autocomplete data (makes/models)
 i18n/  messages/  types/  hooks/
 proxy.ts             # middleware: route protection + locale
@@ -1804,6 +1823,7 @@ Both backends run on **distroless nonroot** images (`gcr.io/distroless/nodejs24-
 | Account deletion | App (Profile → danger zone), web (Profile), and the public `/account-deletion` page. The API anonymizes and soft-deletes |
 | Web cookies | Accept/Reject banner; Google Consent Mode starts as `denied`; AdSense and Vercel Analytics only after accepting |
 | In-app ads | UMP consent before AdMob is initialized; no consent, no ads |
+| Exports | PDF and Excel files are generated in the browser from the vehicle data already on the page; nothing is sent to a server |
 | Avatars | The Google profile picture URL; there's no avatar upload |
 | Screenshots in these docs | They show the maintainer's own account and content (name on a comment); no internal IDs or other users' data |
 
